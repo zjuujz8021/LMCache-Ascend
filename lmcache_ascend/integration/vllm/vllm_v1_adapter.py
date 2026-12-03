@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from collections.abc import Iterable, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 import os
 import time
@@ -213,6 +214,65 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
 
     def _engine_supports_omitted_prefix_tokens_all_modes(self) -> bool:
         return hasattr(LMCacheEngine, "_process_tokens_with_precomputed_hashes")
+
+    def prewarm_prompt_tail(
+        self, req_id: str, positions: tuple[int, ...], target_slots: tuple[int, ...]
+    ) -> bool:
+        """Enqueue Group-0 rows from the request's published CPU source into scratch.
+
+        The caller supplies sorted global positions owned by this rank and their
+        physical HBM slots. On success it can publish the resident mapping on
+        the same stream. No layerwise decode iterator is advanced.
+        """
+        engine = self.lmcache_engine
+        if (
+            self.config.pd_role != "receiver"
+            or not self._is_dsa_two_groups()
+            or not engine.is_healthy()
+        ):
+            return False
+        state = self._worker_retrieve_state.get(req_id)
+        if (
+            state is None or not state.shared_request_active
+            or state.dense_prefix_resident_tokens or not positions
+        ):
+            return False
+        source = self._prepared_sparse_source(state, 0, state.token_count)
+        if source is None or positions[0] < 0 or positions[-1] >= source.total_tokens:
+            return False
+
+        self._consume_dsa_cold_dense_load_readiness(state)
+        selected = torch.tensor(positions, dtype=torch.int32, device=self.device)
+        slots = torch.tensor(target_slots, dtype=torch.long, device=self.device)
+        caches = self._kvcaches_for_group(0)
+        transfer = engine.gpu_connector.batched_to_gpu_head_token_wise(
+            prepared_sparse_source=source,
+            kvcaches=caches,
+            slot_mapping=slots,
+            kv_group=0,
+            registered_destination_layout=getattr(
+                self, "_sparse_destination_binding", None
+            ),
+        )
+        with closing(transfer):
+            next(transfer)
+            try:
+                for _ in source.layers:
+                    transfer.send((selected, 0, slots))
+            finally:
+                # The process importer tracks native stream accesses. In-process
+                # shared chunks can be unpinned when their request binding changes.
+                if source.owner_lease is None:
+                    torch.npu.current_stream().synchronize()
+        row_bytes = sum(engine.gpu_connector.checkpoint_plane_widths(0)) * (
+            engine._shared_cpu_dtype_for_kv_group(0).itemsize
+        )
+        logger.info(
+            "[PROMPT_TAIL_PREWARM] req_id=%s rank=%d rows=%d layers=%d h2d_bytes=%d",
+            req_id, engine.metadata.worker_id, len(positions), len(caches),
+            len(positions) * len(caches) * row_bytes,
+        )
+        return True
 
     def _record_dsa_cold_dense_load_readiness(
         self, state, readiness=None, additional_owners=()
