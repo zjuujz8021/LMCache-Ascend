@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
+import logging
 import os
 import time
 from typing import TYPE_CHECKING, Any, Optional
@@ -28,6 +29,7 @@ from vllm.forward_context import is_forward_context_available
 from vllm_ascend.live_source_handoff import (
     LIVE_SOURCE_EVENT_HANDOFF_KEY,
 )
+import numpy as np
 import torch
 from lmcache_ascend.v1.remote_fill_producer import parse_remote_fill_handoff
 
@@ -216,12 +218,13 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         return hasattr(LMCacheEngine, "_process_tokens_with_precomputed_hashes")
 
     def prewarm_prompt_tail(
-        self, req_id: str, positions: tuple[int, ...], target_slots: tuple[int, ...]
+        self, req_id: str, positions: tuple[int, ...] | memoryview = (), target_slots: tuple[int, ...] | memoryview = (),
+        *, fixed_plan=None,
     ) -> bool:
-        """Enqueue Group-0 rows from the request's published CPU source into scratch.
+        """Enqueue Group-0 rows from the published CPU source into physical HBM slots.
 
-        The caller supplies sorted global positions owned by this rank and their
-        physical HBM slots. On success it can publish the resident mapping on
+        The caller supplies a fixed page plan or explicit rank-local selections
+        in global token coordinates. On success it can publish the resident mapping on
         the same stream. No layerwise decode iterator is advanced.
         """
         engine = self.lmcache_engine
@@ -232,46 +235,65 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         ):
             return False
         state = self._worker_retrieve_state.get(req_id)
+        num_rows = len(positions) if fixed_plan is None else fixed_plan.num_rows
         if (
             state is None or not state.shared_request_active
-            or state.dense_prefix_resident_tokens or not positions
+            or state.dense_prefix_resident_tokens or not num_rows
         ):
             return False
         source = self._prepared_sparse_source(state, 0, state.token_count)
-        if source is None or positions[0] < 0 or positions[-1] >= source.total_tokens:
+        if fixed_plan is None:
+            source_end = positions[-1] + 1
+            if positions[0] < 0:
+                return False
+        else:
+            source_end = max(fixed_plan.ranges.head_end, fixed_plan.ranges.tail_end)
+        if source is None or source_end > source.total_tokens:
             return False
 
         self._consume_dsa_cold_dense_load_readiness(state)
-        selected = torch.tensor(positions, dtype=torch.int32, device=self.device)
-        slots = torch.tensor(target_slots, dtype=torch.long, device=self.device)
         caches = self._kvcaches_for_group(0)
-        transfer = engine.gpu_connector.batched_to_gpu_head_token_wise(
-            prepared_sparse_source=source,
-            kvcaches=caches,
-            slot_mapping=slots,
-            kv_group=0,
-            registered_destination_layout=getattr(
-                self, "_sparse_destination_binding", None
-            ),
-        )
-        with closing(transfer):
-            next(transfer)
-            try:
-                for _ in source.layers:
-                    transfer.send((selected, 0, slots))
-            finally:
-                # The process importer tracks native stream accesses. In-process
-                # shared chunks can be unpinned when their request binding changes.
-                if source.owner_lease is None:
-                    torch.npu.current_stream().synchronize()
-        row_bytes = sum(engine.gpu_connector.checkpoint_plane_widths(0)) * (
-            engine._shared_cpu_dtype_for_kv_group(0).itemsize
-        )
-        logger.info(
-            "[PROMPT_TAIL_PREWARM] req_id=%s rank=%d rows=%d layers=%d h2d_bytes=%d",
-            req_id, engine.metadata.worker_id, len(positions), len(caches),
-            len(positions) * len(caches) * row_bytes,
-        )
+        connector = engine.gpu_connector
+        try:
+            fused = False
+            if self._fuse_fixed_prompt_prewarm:
+                from lmcache_ascend.v1.npu_connector.prompt_prewarm import (
+                    try_fused_prompt_prewarm,
+                )
+
+                fused = try_fused_prompt_prewarm(
+                    connector, source, caches, positions, target_slots, fixed_plan=fixed_plan,
+                )
+            if not fused:
+                if fixed_plan is not None:
+                    positions, target_slots = fixed_plan.token_rows()
+                selected = torch.as_tensor(np.asarray(positions, dtype=np.int32), device=self.device)
+                slots = torch.as_tensor(np.asarray(target_slots, dtype=np.int64), device=self.device)
+                transfer = connector.batched_to_gpu_head_token_wise(
+                    prepared_sparse_source=source,
+                    kvcaches=caches,
+                    slot_mapping=slots,
+                    kv_group=0,
+                    registered_destination_layout=getattr(
+                        self, "_sparse_destination_binding", None
+                    ),
+                )
+                with closing(transfer):
+                    next(transfer)
+                    for _ in source.layers:
+                        transfer.send((selected, 0, slots))
+        finally:
+            # Unleased CPU chunks may be unpinned when the request binding changes.
+            if source.owner_lease is None:
+                torch.npu.current_stream().synchronize()
+        if logger.isEnabledFor(logging.INFO):
+            cpu_dtype = engine._shared_cpu_dtype_for_kv_group(0)
+            row_bytes = sum(connector.checkpoint_plane_widths(0)) * cpu_dtype.itemsize
+            logger.info(
+                "[PROMPT_TAIL_PREWARM] req_id=%s rank=%d rows=%d layers=%d h2d_bytes=%d mode=%s",
+                req_id, engine.metadata.worker_id, num_rows, len(caches),
+                num_rows * len(caches) * row_bytes, "fused" if fused else "layerwise",
+            )
         return True
 
     def _record_dsa_cold_dense_load_readiness(
@@ -311,6 +333,10 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         logger.debug("Initializing LMCacheAscendConnectorV1Impl")
         self._prepare_cold_graph_pointers = bool(
             int(os.getenv("VLLM_ASCEND_SFA_FULL_GRAPH", "0"))
+        )
+        self._fuse_fixed_prompt_prewarm = (
+            int(os.getenv("VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS", "0")) > 0
+            and os.getenv("LMCACHE_ASCEND_FUSED_PROMPT_PREWARM", "1") != "0"
         )
         self._defer_prepared_sparse_setup = self._prepare_cold_graph_pointers
         # Cache the existing dense-load compatibility switches on scheduler and

@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace as NS
 
+import numpy as np
 import pytest
 import torch
 
@@ -120,8 +121,10 @@ def test_derived_preparation_precedes_final_fence(
 
 
 @pytest.mark.parametrize("process_source", [False, True])
+@pytest.mark.parametrize("mode", ["disabled", "unsupported", "fused", "submit_error"])
+@pytest.mark.parametrize("input_kind", ["tuple", "buffer", "plan"])
 def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
-    monkeypatch, caplog, process_source
+    monkeypatch, caplog, process_source, mode, input_kind
 ):
     path = Path(__file__).resolve().parents[2] / (
         "lmcache_ascend/integration/vllm/vllm_v1_adapter.py"
@@ -134,7 +137,7 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
         n for n in cls.body if getattr(n, "name", None) == "prewarm_prompt_tail"
     )
     logger = logging.getLogger(__name__)
-    scope = dict(torch=torch, closing=closing, logger=logger)
+    scope = dict(torch=torch, np=np, closing=closing, logger=logger, logging=logging)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
 
     waits = []
@@ -158,6 +161,23 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
             hbm_layer[slots] = cpu_layer[selected]
         yield
 
+    submissions = []
+
+    def fused_copy(connector, prepared, destinations, positions, slots, *, fixed_plan=None):
+        assert waits == ["source_ready"] and prepared is source
+        if input_kind == "plan":
+            assert fixed_plan is plan and positions == slots == ()
+            positions, slots = (8, 11), (2, 5)
+        if mode == "unsupported":
+            return False
+        submissions.append("fused")
+        if mode == "submit_error":
+            raise RuntimeError("submission failed")
+        destinations[:, list(slots)] = cpu_rows[:, list(positions)]
+        return True
+
+    monkeypatch.setitem(sys.modules, "lmcache_ascend.v1.npu_connector.prompt_prewarm",
+                        NS(try_fused_prompt_prewarm=fused_copy))
     engine = NS(
         is_healthy=lambda: True,
         gpu_connector=NS(
@@ -169,6 +189,7 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
     )
     adapter = NS(
         config=NS(pd_role="receiver"), device="cpu", lmcache_engine=engine,
+        _fuse_fixed_prompt_prewarm=mode != "disabled",
         _is_dsa_two_groups=lambda: True, _worker_retrieve_state={"req": state},
         _prepared_sparse_source=lambda *_: source, _kvcaches_for_group=lambda _: cache,
         _consume_dsa_cold_dense_load_readiness=lambda _: waits.append("source_ready"),
@@ -176,8 +197,33 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
     warm = scope["prewarm_prompt_tail"]
     assert not warm(adapter, "req", (8, 12), (2, 5))  # Partially unavailable.
     assert not waits
+    positions, slots = (8, 11), (2, 5)
+    if input_kind == "buffer":
+        positions = memoryview(np.asarray(positions, dtype=np.int64))
+        slots = memoryview(np.asarray(slots, dtype=np.int64))
+    kwargs = {}
+    if input_kind == "plan":
+        def token_rows():
+            assert mode in ("disabled", "unsupported")
+            return (8, 11), (2, 5)
+
+        plan = NS(num_rows=2, ranges=NS(head_end=0, tail_end=13), token_rows=token_rows)
+        assert not warm(adapter, "req", fixed_plan=plan)
+        assert not waits
+        plan.ranges.tail_end = 12
+        positions, slots = (), ()
+        kwargs["fixed_plan"] = plan
+    if mode == "submit_error":
+        with pytest.raises(RuntimeError, match="submission failed"):
+            warm(adapter, "req", positions, slots, **kwargs)
+        assert not cache.ne(-1).any()
+        assert submissions == ["fused"]
+        assert waits == (["source_ready"] if process_source else ["source_ready", "fence"])
+        return
     with caplog.at_level(logging.INFO):
-        assert warm(adapter, "req", (8, 11), (2, 5))
+        assert warm(adapter, "req", positions, slots, **kwargs)
+    assert submissions == (["fused"] if mode == "fused" else [])
+    assert ("mode=fused" if mode == "fused" else "mode=layerwise") in caplog.text
     assert cache.tolist() == [
         [-1, -1, 8, -1, -1, 11, -1, -1], [-1, -1, 20, -1, -1, 23, -1, -1]
     ]

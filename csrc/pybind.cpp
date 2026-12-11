@@ -434,6 +434,9 @@ PYBIND11_MODULE(c_ops, m) {
         py::arg("lmc_host_interleaved"),
         py::arg("selected_token_counts") = py::none(),
         py::arg("diagnostic_layer_id") = -1);
+  m.def("fused_prompt_prewarm", &fused_prompt_prewarm, py::arg("metadata"),
+        py::arg("layers"), py::arg("chunks"), py::arg("chunk_size"),
+        py::arg("k_bytes"), py::arg("pe_bytes"));
   m.def("sparse_graph_kv_transfer", &sparse_graph_kv_transfer,
         py::arg("destination_state"), py::arg("slots"), py::arg("selected"),
         py::arg("counts"), py::arg("ptrs"), py::arg("limits"), py::arg("chunk_size"),
