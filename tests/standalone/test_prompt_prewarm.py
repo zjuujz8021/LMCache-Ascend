@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for the exact descriptors consumed by the multilayer transfer."""
 
+from contextlib import contextmanager
 import importlib.util
 from pathlib import Path
 import sys
@@ -143,3 +144,100 @@ def test_bind_destinations_preserves_layer_and_plane_order():
     ptrs, slots = prewarm._bind_destinations(pairs)
     assert slots == 4
     assert ptrs.ravel().tolist() == [p.data_ptr() for p in planes]
+
+
+@pytest.mark.parametrize("streams", [1, 2, 4])
+def test_sdma_batches_cover_all_layers_and_join_before_publish(monkeypatch, streams):
+    """Model stream dependencies without synchronizing the host or reading the NPU."""
+    num_layers = 7
+    chunks = torch.arange(num_layers * 2).view(num_layers, 2) + 1000
+    tails = [3, 8, 5, 4, 8, 6, 7]
+    runs = np.array([[0, 4, 11, 4], [1, 0, 3, 3]], dtype=np.int64)
+    caches = [(torch.empty(2, 8), torch.empty(2, 8)) for _ in tails]
+    manifest = object()
+    held, batches = set(), []
+
+    def table(desc, base, layers):
+        assert (desc, base, layers) == (manifest, 1000, num_layers)
+        return chunks
+
+    class Stream:
+        def __init__(self):
+            self.work = set()
+
+        def wait_event(self, event):
+            self.work.update(event.recorded)
+
+    class Event:
+        def record(self, stream):
+            self.recorded = stream.work.copy()
+
+    main = active = Stream()
+
+    @contextmanager
+    def select(stream):
+        nonlocal active
+        active = stream
+        try:
+            yield
+        finally:
+            active = main
+
+    def submit(host, planes, spans, chunk, k_bytes, pe_bytes):
+        assert active in held and ready in active.work
+        assert (chunk, k_bytes, pe_bytes) == (8, 1024, 128)
+        assert spans is runs and len(planes) > 0
+        active.work.update(host[:, 0])
+        batches.append((host, planes))
+
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        NS(current_stream=lambda: active, Stream=Stream, Event=Event, stream=select),
+        raising=False,
+    )
+    monkeypatch.setitem(
+        sys.modules, "lmcache_ascend", NS(c_ops=NS(sdma_prompt_prewarm=submit))
+    )
+    monkeypatch.setitem(
+        sys.modules, "lmcache.v1.rpc.storage_import", NS(source_pointer_table=table)
+    )
+    connector = NS(
+        _group_layouts={0: NS(prompt_prewarm_row_bytes=(1024, 128))},
+        native_source_lifetime=NS(note=lambda src, stream: held.add(stream)),
+        compact_source_importer=NS(
+            source_manifest=lambda src: manifest, mapping=NS(ptr=1000)
+        ),
+    )
+    source = NS(
+        validated_chunk_size=8,
+        chunk_token_counts=(8, 3),
+        physical_chunk_token_counts=[(8, t) for t in tails],
+        owner_lease=object(),
+    )
+    sdma = prewarm.SdmaPromptPrewarm(streams)
+    for step in range(2):
+        held.clear()
+        batches.clear()
+        chunks.add_(100)
+        ready = f"ready-{step}"
+        main.work = {ready}
+        assert prewarm.try_fused_prompt_prewarm(
+            connector,
+            source,
+            caches,
+            (),
+            (),
+            fixed_plan=NS(copy_runs=lambda *_: runs),
+            sdma=sdma,
+        )
+        assert active is main and len(held) == len(batches) == streams
+        assert {ready, *chunks[:, 0].tolist()} <= main.work
+        np.testing.assert_array_equal(np.vstack([b[0] for b in batches]), chunks)
+        np.testing.assert_array_equal(
+            np.vstack([b[1] for b in batches]),
+            [
+                [k.data_ptr(), pe.data_ptr(), t]
+                for (k, pe), t in zip(caches, tails, strict=True)
+            ],
+        )

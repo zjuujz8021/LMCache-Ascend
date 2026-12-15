@@ -35,8 +35,70 @@ def _bind_destinations(caches):
     return np.asarray(addresses, dtype=np.int64), num_blocks * block_size
 
 
+class SdmaPromptPrewarm:
+    """Submit one batch per stream for a process-backed fixed prompt."""
+
+    def __init__(self, streams: int):
+        from lmcache_ascend import c_ops
+
+        if streams < 1:
+            raise ValueError("Prompt prewarm SDMA stream count must be positive")
+        if not hasattr(c_ops, "sdma_prompt_prewarm"):
+            raise RuntimeError(
+                "Rebuild LMCache-Ascend with CANN aclrtMemcpyBatchAsync support "
+                "or set LMCACHE_ASCEND_PROMPT_PREWARM_SDMA_STREAMS=0"
+            )
+        self._submit = c_ops.sdma_prompt_prewarm
+        self.streams = streams
+        # The current stream takes the last layer range. A single batch needs
+        # no side streams, events, or stream switches.
+        self._side = tuple(
+            (torch.npu.Stream(), torch.npu.Event()) for _ in range(streams - 1)
+        )
+        self._ready = torch.npu.Event() if self._side else None
+
+    def copy(self, connector, source, destinations, tail_rows, runs, row_bytes):
+        """Enqueue disjoint layers and order subsequent work on the caller's stream."""
+        from lmcache.v1.rpc.storage_import import source_pointer_table
+
+        importer = connector.compact_source_importer
+        num_layers = len(destinations)
+        # Rebase the same manifest at the worker's CPU address. The device
+        # pointers used by AIV cannot be passed as host addresses to ACL.
+        chunks = source_pointer_table(
+            importer.source_manifest(source), importer.mapping.ptr, num_layers
+        ).numpy()
+        planes = np.empty((num_layers, 3), dtype=np.int64)
+        planes[:, :2] = destinations
+        planes[:, 2] = tail_rows
+        args = (runs, source.validated_chunk_size, *row_bytes)
+        current = torch.npu.current_stream()
+        note = connector.native_source_lifetime.note
+        note(source, current)
+        if not self._side or num_layers == 1:
+            self._submit(chunks, planes, *args)
+            return
+
+        # Source readiness and prior uses of these HBM slots precede this fork.
+        self._ready.record(current)
+        workers = self._side[: num_layers - 1]
+        first = 0
+        for i, (stream, done) in enumerate(workers, 1):
+            stop = i * num_layers // (len(workers) + 1)
+            note(source, stream)
+            stream.wait_event(self._ready)
+            with torch.npu.stream(stream):
+                self._submit(chunks[first:stop], planes[first:stop], *args)
+            done.record(stream)
+            first = stop
+        self._submit(chunks[first:], planes[first:], *args)
+        # publish_fixed_prompt and attention follow on the current stream.
+        for _, done in workers:
+            current.wait_event(done)
+
+
 def try_fused_prompt_prewarm(
-    connector, source, caches, positions, slots, *, fixed_plan=None
+    connector, source, caches, positions, slots, *, fixed_plan=None, sdma=None
 ):
     """Return False only before payload submission, for a layerwise fallback."""
     from lmcache_ascend import c_ops
@@ -68,6 +130,15 @@ def try_fused_prompt_prewarm(
         runs = _copy_runs(positions, slots, chunk_size, source.total_tokens, capacity)
     else:
         runs = fixed_plan.copy_runs(chunk_size, capacity)
+    # PE follows the physical K plane even for a truncated logical prefix.
+    physical = source.physical_chunk_token_counts
+    tail_rows = (
+        [row[-1] for row in physical] if physical else source.chunk_token_counts[-1]
+    )
+    if sdma is not None:
+        sdma.copy(connector, source, destinations, tail_rows, runs, row_bytes)
+        return True
+
     # One small async metadata upload. The pinned allocator tracks this copy.
     num_layers = len(caches)
     host = torch.empty((num_layers + len(runs), 4), dtype=torch.int64, pin_memory=True)
@@ -75,11 +146,7 @@ def try_fused_prompt_prewarm(
     layers = descriptors[:num_layers]
     layers[:, 0] = [layer.chunk_ptrs_npu.data_ptr() for layer in source.layers]
     layers[:, 1:3] = destinations
-    # PE follows the physical K plane even for a truncated logical prefix.
-    physical = source.physical_chunk_token_counts
-    layers[:, 3] = (
-        [row[-1] for row in physical] if physical else source.chunk_token_counts[-1]
-    )
+    layers[:, 3] = tail_rows
     descriptors[num_layers:] = runs
     packed = host.to(layout.kv_device, non_blocking=True)
     if source.owner_lease is not None:

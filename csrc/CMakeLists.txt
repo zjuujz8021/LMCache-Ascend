@@ -60,3 +60,23 @@ set(PYMODULE_FILES
 )
 
 pybind11_add_module(c_ops ${PYMODULE_FILES})
+
+# Older CANN toolkits can still build and use the original AIV transfer.
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_INCLUDES "${ASCEND_CANN_PACKAGE_PATH}/include")
+check_cxx_source_compiles([=[
+  #include <acl/acl_rt.h>
+  int main() {
+    aclrtMemcpyBatchAttr attr{};
+    attr.srcLoc.type = ACL_MEM_LOCATION_TYPE_HOST;
+    attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    (void)aclrtMemcpyBatchAsync;
+    return 0;
+  }
+]=] LMCACHE_HAS_BATCH_MEMCPY)
+cmake_pop_check_state()
+if(LMCACHE_HAS_BATCH_MEMCPY)
+  target_compile_definitions(c_ops PRIVATE LMCACHE_HAS_BATCH_MEMCPY)
+endif()

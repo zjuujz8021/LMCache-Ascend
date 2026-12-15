@@ -254,6 +254,7 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         self._consume_dsa_cold_dense_load_readiness(state)
         caches = self._kvcaches_for_group(0)
         connector = engine.gpu_connector
+        sdma = self._prompt_sdma if source.owner_lease is not None else None
         try:
             fused = False
             if self._fuse_fixed_prompt_prewarm:
@@ -262,7 +263,8 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 )
 
                 fused = try_fused_prompt_prewarm(
-                    connector, source, caches, positions, target_slots, fixed_plan=fixed_plan,
+                    connector, source, caches, positions, target_slots,
+                    fixed_plan=fixed_plan, sdma=sdma,
                 )
             if not fused:
                 if fixed_plan is not None:
@@ -289,10 +291,13 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         if logger.isEnabledFor(logging.INFO):
             cpu_dtype = engine._shared_cpu_dtype_for_kv_group(0)
             row_bytes = sum(connector.checkpoint_plane_widths(0)) * cpu_dtype.itemsize
+            mode = "fused" if fused else "layerwise"
+            if fused and sdma is not None:
+                mode = f"sdma streams={min(sdma.streams, len(caches))}"
             logger.info(
                 "[PROMPT_TAIL_PREWARM] req_id=%s rank=%d rows=%d layers=%d h2d_bytes=%d mode=%s",
                 req_id, engine.metadata.worker_id, num_rows, len(caches),
-                num_rows * len(caches) * row_bytes, "fused" if fused else "layerwise",
+                num_rows * len(caches) * row_bytes, mode,
             )
         return True
 
@@ -358,6 +363,20 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 else {}
             ),
         )
+        self._prompt_sdma = None
+        if (
+            self._fuse_fixed_prompt_prewarm
+            and role == KVConnectorRole.WORKER
+            and self.config.pd_role == "receiver"
+            and self.config.decoder_storage_mode == "process"
+        ):
+            streams = int(os.getenv("LMCACHE_ASCEND_PROMPT_PREWARM_SDMA_STREAMS", "0"))
+            if streams:
+                from lmcache_ascend.v1.npu_connector.prompt_prewarm import (
+                    SdmaPromptPrewarm,
+                )
+
+                self._prompt_sdma = SdmaPromptPrewarm(streams)
         if role == KVConnectorRole.WORKER and getattr(self, "_dsa_dcp_size", None):
             from vllm.distributed.parallel_state import get_tp_group
             from lmcache_ascend.v1.dcp_write_group import DcpWriteGroup

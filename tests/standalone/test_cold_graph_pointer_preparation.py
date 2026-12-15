@@ -121,7 +121,9 @@ def test_derived_preparation_precedes_final_fence(
 
 
 @pytest.mark.parametrize("process_source", [False, True])
-@pytest.mark.parametrize("mode", ["disabled", "unsupported", "fused", "submit_error"])
+@pytest.mark.parametrize(
+    "mode", ["disabled", "unsupported", "fused", "sdma", "submit_error"]
+)
 @pytest.mark.parametrize("input_kind", ["tuple", "buffer", "plan"])
 def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
     monkeypatch, caplog, process_source, mode, input_kind
@@ -162,9 +164,14 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
         yield
 
     submissions = []
+    batch = NS(streams=2) if mode in ("sdma", "submit_error") else None
 
-    def fused_copy(connector, prepared, destinations, positions, slots, *, fixed_plan=None):
+    def fused_copy(
+        connector, prepared, destinations, positions, slots, *,
+        fixed_plan=None, sdma=None,
+    ):
         assert waits == ["source_ready"] and prepared is source
+        assert sdma is (batch if process_source else None)
         if input_kind == "plan":
             assert fixed_plan is plan and positions == slots == ()
             positions, slots = (8, 11), (2, 5)
@@ -190,6 +197,7 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
     adapter = NS(
         config=NS(pd_role="receiver"), device="cpu", lmcache_engine=engine,
         _fuse_fixed_prompt_prewarm=mode != "disabled",
+        _prompt_sdma=batch,
         _is_dsa_two_groups=lambda: True, _worker_retrieve_state={"req": state},
         _prepared_sparse_source=lambda *_: source, _kvcaches_for_group=lambda _: cache,
         _consume_dsa_cold_dense_load_readiness=lambda _: waits.append("source_ready"),
@@ -222,8 +230,11 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
         return
     with caplog.at_level(logging.INFO):
         assert warm(adapter, "req", positions, slots, **kwargs)
-    assert submissions == (["fused"] if mode == "fused" else [])
-    assert ("mode=fused" if mode == "fused" else "mode=layerwise") in caplog.text
+    assert submissions == (["fused"] if mode in ("fused", "sdma") else [])
+    expected_mode = "fused" if submissions else "layerwise"
+    if mode == "sdma" and process_source:
+        expected_mode = "sdma streams=2"
+    assert f"mode={expected_mode}" in caplog.text
     assert cache.tolist() == [
         [-1, -1, 8, -1, -1, 11, -1, -1], [-1, -1, 20, -1, -1, 23, -1, -1]
     ]

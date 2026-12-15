@@ -280,14 +280,24 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
             obj.ref_count_down()
 
 
+@pytest.mark.parametrize("sdma_streams", [0, 1, 2])
 @pytest.mark.parametrize("world,rank", [(1, 0), (4, 0), (4, 3)])
 @pytest.mark.parametrize("use_page_plan", [False, True])
-def test_fused_prompt_prewarm_plane_and_slot_parity(world, rank, use_page_plan):
+def test_fused_prompt_prewarm_plane_and_slot_parity(
+    world, rank, use_page_plan, sdma_streams
+):
     """Exercise the real multilayer launch with registered host memory and fragmented HBM pages."""
     from types import SimpleNamespace as NS
 
+    import numpy as np
     from lmcache.v1.memory_management import PinMemoryAllocator
-    from lmcache_ascend.v1.npu_connector.prompt_prewarm import try_fused_prompt_prewarm
+    from lmcache_ascend import c_ops
+    from lmcache_ascend.v1.npu_connector.prompt_prewarm import (
+        SdmaPromptPrewarm, try_fused_prompt_prewarm,
+    )
+
+    if sdma_streams and not hasattr(c_ops, "sdma_prompt_prewarm"):
+        pytest.skip("CANN does not provide aclrtMemcpyBatchAsync")
 
     helpers = Path(__file__).resolve().parents[2] / "benchmark/v1/kv_transfer"
     sys.path.insert(0, str(helpers))
@@ -310,7 +320,6 @@ def test_fused_prompt_prewarm_plane_and_slot_parity(world, rank, use_page_plan):
     slots = [pages[i // page] * page + i % page for i in range(len(positions))]
     plan = None
     if use_page_plan:
-        import numpy as np
         from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
             plan_fixed_prompt,
             publish_fixed_prompt,
@@ -328,6 +337,7 @@ def test_fused_prompt_prewarm_plane_and_slot_parity(world, rank, use_page_plan):
     connector = NS(_group_layouts={0: layout}, lmcache_chunk_size=chunk)
     allocator = PinMemoryAllocator(16 * 1024 * 1024)
     owners, caches, sources, expected, physical = [], [], [], [], []
+    host_addresses = []
     try:
         for layer in range(layout.num_layers):
             # The final K plane has a different physical stride in each layer.
@@ -350,6 +360,7 @@ def test_fused_prompt_prewarm_plane_and_slot_parity(world, rank, use_page_plan):
                     by_plane[plane].append(rows[: logical[chunk_id]])
                 chunks.append(data)
             sources.append(NS(chunk_ptrs_npu=build_chunk_ptrs_npu(chunks, device)))
+            host_addresses.append([t.data_ptr() for t in chunks])
             pair = tuple(
                 torch.full((len(pages), page, 1, w), -1, dtype=dtype, device=device)
                 for w in widths
@@ -369,17 +380,34 @@ def test_fused_prompt_prewarm_plane_and_slot_parity(world, rank, use_page_plan):
             pointer_device=device,
             owner_lease=None,
         )
+        sdma = None
+        if sdma_streams:
+            sdma = SdmaPromptPrewarm(sdma_streams)
+            # Flat chunks in the registered allocation, with the same host
+            # offsets the storage process supplies to its worker importer.
+            host = np.asarray(host_addresses, dtype="<u8")
+            base = int(host.min())
+            manifest = NS(
+                chunk_starts=range(len(logical)), page_offsets=b"", geometry_ids=b"",
+                page_chunk_indices=b"", flat_offsets=(host - base).tobytes(),
+            )
+            connector.compact_source_importer = NS(
+                mapping=NS(ptr=base), source_manifest=lambda _: manifest,
+            )
+            # owners above hold all registered chunks until the final fence.
+            connector.native_source_lifetime = NS(note=lambda *_: None)
+            source.owner_lease = object()
         assert try_fused_prompt_prewarm(
             connector, source, caches, () if use_page_plan else positions, () if use_page_plan else slots,
-            fixed_plan=plan,
+            fixed_plan=plan, sdma=sdma,
         )
+        # A consumer on the original stream must see every side stream's rows.
+        snapshots = [t.clone() for pair in caches for t in pair]
         if use_page_plan:
             publish_fixed_prompt(states, 1, 17, plan.ranges)
             for state in states:
                 assert state.generations.cpu().tolist() == [[-1] * 8, [-1, 17, *plan.ranges, -1]]
-        for actual, reference in zip(
-            (t for pair in caches for t in pair), expected, strict=True
-        ):
+        for actual, reference in zip(snapshots, expected, strict=True):
             torch.testing.assert_close(
                 actual.view_as(reference).cpu(), reference, rtol=0, atol=0
             )

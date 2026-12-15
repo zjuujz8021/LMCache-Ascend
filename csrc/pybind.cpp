@@ -7,6 +7,9 @@
 #include "mem_kernels.h"
 #include "indexer_c8.h"
 #include "pos_kernels.h"
+#ifdef LMCACHE_HAS_BATCH_MEMCPY
+#include "prompt_prewarm_sdma.h"
+#endif
 #include <cstdint>
 #include <chrono>
 #include <iostream>
@@ -437,6 +440,11 @@ PYBIND11_MODULE(c_ops, m) {
   m.def("fused_prompt_prewarm", &fused_prompt_prewarm, py::arg("metadata"),
         py::arg("layers"), py::arg("chunks"), py::arg("chunk_size"),
         py::arg("k_bytes"), py::arg("pe_bytes"));
+#ifdef LMCACHE_HAS_BATCH_MEMCPY
+  m.def("sdma_prompt_prewarm", &lmc::sdma_prompt_prewarm, py::arg("host_chunks"),
+        py::arg("layers"), py::arg("runs"), py::arg("chunk_size"),
+        py::arg("k_bytes"), py::arg("pe_bytes"));
+#endif
   m.def("sparse_graph_kv_transfer", &sparse_graph_kv_transfer,
         py::arg("destination_state"), py::arg("slots"), py::arg("selected"),
         py::arg("counts"), py::arg("ptrs"), py::arg("limits"), py::arg("chunk_size"),
