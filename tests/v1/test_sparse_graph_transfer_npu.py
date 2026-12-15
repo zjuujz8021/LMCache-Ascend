@@ -280,7 +280,7 @@ def test_one_capture_replays_live_topk_and_growing_cpu_history(
             obj.ref_count_down()
 
 
-@pytest.mark.parametrize("sdma_streams", [0, 1, 2])
+@pytest.mark.parametrize("sdma_streams", [0, 1, 2, 4])
 @pytest.mark.parametrize("world,rank", [(1, 0), (4, 0), (4, 3)])
 @pytest.mark.parametrize("use_page_plan", [False, True])
 def test_fused_prompt_prewarm_plane_and_slot_parity(
@@ -329,9 +329,10 @@ def test_fused_prompt_prewarm_plane_and_slot_parity(
         states = tuple(NS(generations=torch.full((2, 8), -1, dtype=torch.int64, device=device)) for _ in range(2))
     dtype = torch.bfloat16
     widths = (512, 64)
+    tail_counts = (chunk, tail, 133, 157, 209)
     layout = NS(
         prompt_prewarm_row_bytes=tuple(w * dtype.itemsize for w in widths),
-        num_layers=3,
+        num_layers=len(tail_counts),
         kv_device=device,
     )
     connector = NS(_group_layouts={0: layout}, lmcache_chunk_size=chunk)
@@ -341,7 +342,7 @@ def test_fused_prompt_prewarm_plane_and_slot_parity(
     try:
         for layer in range(layout.num_layers):
             # The final K plane has a different physical stride in each layer.
-            counts = (*logical[:-1], (chunk, tail, 133)[layer])
+            counts = (*logical[:-1], tail_counts[layer])
             physical.append(counts)
             chunks = []
             by_plane = [[], []]
@@ -397,10 +398,24 @@ def test_fused_prompt_prewarm_plane_and_slot_parity(
             # owners above hold all registered chunks until the final fence.
             connector.native_source_lifetime = NS(note=lambda *_: None)
             source.owner_lease = object()
-        assert try_fused_prompt_prewarm(
-            connector, source, caches, () if use_page_plan else positions, () if use_page_plan else slots,
-            fixed_plan=plan, sdma=sdma,
-        )
+        def submit():
+            assert try_fused_prompt_prewarm(
+                connector, source, caches, () if use_page_plan else positions, () if use_page_plan else slots,
+                fixed_plan=plan, sdma=sdma,
+            )
+
+        if sdma_streams == 4:
+            # Mirror the cold worker's load stream and the single event handed to decode.
+            consumer = torch.npu.current_stream()
+            load = torch.npu.Stream()
+            load.wait_stream(consumer)
+            with torch.npu.stream(load):
+                submit()
+                ready = torch.npu.Event()
+                ready.record(load)
+            consumer.wait_event(ready)
+        else:
+            submit()
         # A consumer on the original stream must see every side stream's rows.
         snapshots = [t.clone() for pair in caches for t in pair]
         if use_page_plan:

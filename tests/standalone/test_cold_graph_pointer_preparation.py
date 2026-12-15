@@ -120,14 +120,8 @@ def test_derived_preparation_precedes_final_fence(
     assert trace == expected
 
 
-@pytest.mark.parametrize("process_source", [False, True])
-@pytest.mark.parametrize(
-    "mode", ["disabled", "unsupported", "fused", "sdma", "submit_error"]
-)
-@pytest.mark.parametrize("input_kind", ["tuple", "buffer", "plan"])
-def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
-    monkeypatch, caplog, process_source, mode, input_kind
-):
+@pytest.fixture
+def prewarm_methods():
     path = Path(__file__).resolve().parents[2] / (
         "lmcache_ascend/integration/vllm/vllm_v1_adapter.py"
     )
@@ -135,13 +129,54 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
         n for n in ast.parse(path.read_text()).body
         if isinstance(n, ast.ClassDef) and n.name == "LMCacheAscendConnectorV1Impl"
     )
-    method = next(
-        n for n in cls.body if getattr(n, "name", None) == "prewarm_prompt_tail"
-    )
+    names = {
+        "_configure_prompt_prewarm", "_submit_prompt_prewarm", "_log_prompt_prewarm",
+        "prewarm_prompt_tail", "prewarm_cold_fixed_prompt",
+    }
+    cls.body = [n for n in cls.body if getattr(n, "name", None) in names]
     logger = logging.getLogger(__name__)
-    scope = dict(torch=torch, np=np, closing=closing, logger=logger, logging=logging)
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
+    scope = dict(torch=torch, np=np, closing=closing, logger=logger, logging=logging,
+                 LMCacheConnectorV1Impl=NS, os=os, KVConnectorRole=NS(WORKER="worker"))
+    module = ast.parse("from __future__ import annotations")
+    module.body.append(cls)
+    exec(compile(module, str(path), "exec"), scope)
+    return scope[cls.name]
 
+
+@pytest.mark.parametrize("overlap", [0, 1])
+@pytest.mark.parametrize("fused,streams", [(0, 0), (1, 0), (1, 4), (0, 4)])
+def test_overlap_switch_is_independent_of_backend(
+    monkeypatch, prewarm_methods, overlap, fused, streams
+):
+    monkeypatch.setenv("VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS", "16384")
+    monkeypatch.setenv("LMCACHE_ASCEND_FUSED_PROMPT_PREWARM", str(fused))
+    monkeypatch.setenv("LMCACHE_ASCEND_PROMPT_PREWARM_SDMA_STREAMS", str(streams))
+    monkeypatch.setenv("LMCACHE_ASCEND_OVERLAP_PROMPT_PREWARM", str(overlap))
+    monkeypatch.setitem(
+        sys.modules, "lmcache_ascend.v1.npu_connector.prompt_prewarm",
+        NS(SdmaPromptPrewarm=lambda count: NS(streams=count)),
+    )
+    for role in ("worker", "scheduler"):
+        adapter = prewarm_methods(
+            config=NS(pd_role="receiver", decoder_storage_mode="process"),
+            _fixed_prompt_geometry=(32, 34, 16384),
+        )
+        adapter._configure_prompt_prewarm(role)
+        assert adapter._overlap_fixed_prompt_prewarm == bool(overlap)
+        assert adapter._fuse_fixed_prompt_prewarm == bool(fused)
+        sdma = adapter._cold_prompt_sdma if overlap else adapter._prompt_sdma
+        expected = streams if role == "worker" and fused else 0
+        assert getattr(sdma, "streams", 0) == expected
+
+
+@pytest.mark.parametrize("process_source", [False, True])
+@pytest.mark.parametrize(
+    "mode", ["disabled", "unsupported", "fused", "sdma", "submit_error"]
+)
+@pytest.mark.parametrize("input_kind", ["tuple", "buffer", "plan"])
+def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
+    monkeypatch, caplog, process_source, mode, input_kind, prewarm_methods
+):
     waits = []
     stream = NS(synchronize=lambda: waits.append("fence"))
     monkeypatch.setattr(torch, "npu", NS(current_stream=lambda: stream), raising=False)
@@ -194,15 +229,15 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
         metadata=NS(worker_id=2),
         _shared_cpu_dtype_for_kv_group=lambda _: torch.int64,
     )
-    adapter = NS(
+    adapter = prewarm_methods(
         config=NS(pd_role="receiver"), device="cpu", lmcache_engine=engine,
         _fuse_fixed_prompt_prewarm=mode != "disabled",
-        _prompt_sdma=batch,
+        _prompt_sdma=batch, _cold_prompt_sdma=None,
         _is_dsa_two_groups=lambda: True, _worker_retrieve_state={"req": state},
         _prepared_sparse_source=lambda *_: source, _kvcaches_for_group=lambda _: cache,
         _consume_dsa_cold_dense_load_readiness=lambda _: waits.append("source_ready"),
     )
-    warm = scope["prewarm_prompt_tail"]
+    warm = prewarm_methods.prewarm_prompt_tail
     assert not warm(adapter, "req", (8, 12), (2, 5))  # Partially unavailable.
     assert not waits
     positions, slots = (8, 11), (2, 5)
@@ -242,3 +277,92 @@ def test_prompt_tail_uses_global_rows_and_existing_slots_in_every_layer(
     assert "req_id=req rank=2 rows=2 layers=2 h2d_bytes=32" in caplog.text
     state.dense_prefix_resident_tokens = 12
     assert not warm(adapter, "req", (8, 11), (2, 5))
+
+
+@pytest.mark.parametrize("world,rank", [(None, 0), (4, 0), (4, 3)])
+@pytest.mark.parametrize("change", [None, "pages", "frontier"])
+@pytest.mark.parametrize("mode", ["fused", "sdma", "layerwise", "unsupported"])
+def test_fixed_prompt_load_stream_handoff(
+    monkeypatch, prewarm_methods, world, rank, change, mode
+):
+    copies = []
+    stream = object()
+    current = ["forward"]
+    caches = [object() for _ in range(4)]
+    source = NS(total_tokens=20001, owner_lease=object(), layers=range(4))
+    sdma_worker = NS(streams=4) if mode == "sdma" else None
+    logged = []
+    state = NS(shared_request_active=True, dense_prefix_resident_tokens=0, token_count=20001)
+    request = NS(
+        req_id="r", token_ids=range(20001), dsa_nonresident_frontier=20000,
+        dsa_fixed_prompt_block_ids=(21, 22, 37, 38),
+    )
+
+    @contextmanager
+    def use_stream(active):
+        assert active is stream
+        current.append(active)
+        yield
+        current.pop()
+
+    def planner(length, frontier, window, block, size, owner, pages, first, *, max_rows):
+        assert (length, frontier, window, block) == (20001, 20000, 512, 128)
+        assert (size, owner, first) == (world or 1, rank, 4096)
+        assert max_rows == (None if world else 15904)
+        assert pages.tolist() == list(request.dsa_fixed_prompt_block_ids)
+        return NS(num_rows=128, ranges=NS(head_end=0, tail_end=frontier), block_ids=pages,
+                  token_rows=lambda: (range(128), range(128)))
+
+    def submit(connector, prepared, dest, positions, slots, *, fixed_plan, sdma=None):
+        assert prepared is source and dest is caches
+        assert mode != "layerwise"
+        if mode == "unsupported":
+            return False
+        if current[-1] is stream:
+            assert sdma is sdma_worker
+        elif mode == "sdma":
+            assert sdma is not sdma_worker and sdma.streams == 4
+        copies.append(current[-1])
+        return True
+
+    def layerwise(**kwargs):
+        assert mode in ("layerwise", "unsupported")
+        for _ in source.layers:
+            selected, _, slots = yield
+            assert selected.numel() == slots.numel() == 128
+        copies.append(current[-1])
+        yield
+
+    monkeypatch.setattr(torch, "npu", NS(stream=use_stream), raising=False)
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache",
+        NS(plan_fixed_prompt=planner),
+    )
+    monkeypatch.setitem(sys.modules, "lmcache_ascend.v1.npu_connector.prompt_prewarm",
+                        NS(try_fused_prompt_prewarm=submit, SdmaPromptPrewarm=lambda n: NS(streams=n)))
+    waits = []
+    adapter = prewarm_methods(
+        _fixed_prompt_geometry=(32, 4, 512), _block_size=128,
+        _dsa_dcp_size=world, _fixed_prompt_rank=rank, _prompt_sdma=None,
+        _cold_prompt_sdma=sdma_worker, _fuse_fixed_prompt_prewarm=mode != "layerwise",
+        _log_prompt_prewarm=lambda *a: logged.append(a[-1]), device="cpu",
+        config=NS(pd_role="receiver"), _is_dsa_two_groups=lambda: True,
+        lmcache_engine=NS(gpu_connector=NS(load_stream=stream, batched_to_gpu_head_token_wise=layerwise),
+                          is_healthy=lambda: True),
+        _worker_retrieve_state={"r": state}, _prepared_sparse_source=lambda *_: source,
+        _kvcaches_for_group=lambda _: caches, _consume_dsa_cold_dense_load_readiness=waits.append,
+    )
+    state.cold_fixed_prompt_plan = adapter.prewarm_cold_fixed_prompt(request, source, caches)
+    assert copies == [stream] and not waits
+    expected_mode = {"unsupported": "layerwise", "sdma": "sdma streams=4"}.get(mode, mode)
+    assert logged == [expected_mode + " phase=cold_load"]
+    actual = NS(
+        num_rows=128, ranges=NS(head_end=0, tail_end=19999 if change == "frontier" else 20000),
+        block_ids=np.asarray(request.dsa_fixed_prompt_block_ids),
+        token_rows=lambda: (range(128), range(128)),
+    )
+    if change == "pages":
+        actual.block_ids[0] = 44
+    assert adapter.prewarm_prompt_tail("r", fixed_plan=actual)
+    assert copies == ([stream, "forward"] if change else [stream])
+    assert waits == [state] and state.cold_fixed_prompt_plan is None

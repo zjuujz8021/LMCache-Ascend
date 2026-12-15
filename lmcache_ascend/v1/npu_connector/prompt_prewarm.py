@@ -83,18 +83,21 @@ class SdmaPromptPrewarm:
         self._ready.record(current)
         workers = self._side[: num_layers - 1]
         first = 0
-        for i, (stream, done) in enumerate(workers, 1):
-            stop = i * num_layers // (len(workers) + 1)
-            note(source, stream)
-            stream.wait_event(self._ready)
-            with torch.npu.stream(stream):
-                self._submit(chunks[first:stop], planes[first:stop], *args)
-            done.record(stream)
-            first = stop
-        self._submit(chunks[first:], planes[first:], *args)
-        # publish_fixed_prompt and attention follow on the current stream.
-        for _, done in workers:
-            current.wait_event(done)
+        try:
+            for i, (stream, _) in enumerate(workers, 1):
+                stop = i * num_layers // (len(workers) + 1)
+                note(source, stream)
+                stream.wait_event(self._ready)
+                with torch.npu.stream(stream):
+                    self._submit(chunks[first:stop], planes[first:stop], *args)
+                first = stop
+            self._submit(chunks[first:], planes[first:], *args)
+        finally:
+            # Cold completion and error cleanup both fence the caller stream.
+            # Include side copies even if a later batch failed to submit.
+            for stream, done in workers:
+                done.record(stream)
+                current.wait_event(done)
 
 
 def try_fused_prompt_prewarm(

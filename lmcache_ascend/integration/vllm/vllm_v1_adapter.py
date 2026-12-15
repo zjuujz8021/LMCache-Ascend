@@ -217,6 +217,60 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
     def _engine_supports_omitted_prefix_tokens_all_modes(self) -> bool:
         return hasattr(LMCacheEngine, "_process_tokens_with_precomputed_hashes")
 
+    def _configure_prompt_prewarm(self, role: KVConnectorRole) -> None:
+        """Choose when to fill fixed pages independently of the transfer backend."""
+        self._fuse_fixed_prompt_prewarm = (
+            int(os.getenv("VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS", "0")) > 0
+            and os.getenv("LMCACHE_ASCEND_FUSED_PROMPT_PREWARM", "1") != "0"
+        )
+        process_receiver = (
+            self.config.pd_role == "receiver"
+            and self.config.decoder_storage_mode == "process"
+        )
+        self._overlap_fixed_prompt_prewarm = (
+            process_receiver
+            and getattr(self, "_fixed_prompt_geometry", None) is not None
+            and os.getenv("LMCACHE_ASCEND_OVERLAP_PROMPT_PREWARM", "1") != "0"
+        )
+        self._fixed_prompt_rank = 0
+        self._prompt_sdma = None
+        self._cold_prompt_sdma = None
+        if process_receiver and self._fuse_fixed_prompt_prewarm and role == KVConnectorRole.WORKER:
+            streams = int(os.getenv("LMCACHE_ASCEND_PROMPT_PREWARM_SDMA_STREAMS", "0"))
+            if streams:
+                from lmcache_ascend.v1.npu_connector.prompt_prewarm import SdmaPromptPrewarm
+
+                if self._overlap_fixed_prompt_prewarm:
+                    self._cold_prompt_sdma = SdmaPromptPrewarm(streams)
+                else:
+                    self._prompt_sdma = SdmaPromptPrewarm(streams)
+
+    def prewarm_cold_fixed_prompt(self, request: ReqMeta, source: Any, caches: list) -> Any:
+        """Queue fixed rows from the imported Group-0 source on the cold load stream.
+
+        Return the submitted plan for the first decode, or None when this rank
+        has no rows.
+        """
+        from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
+            plan_fixed_prompt,
+        )
+
+        first, _, window = self._fixed_prompt_geometry
+        block = self._block_size
+        frontier = request.dsa_nonresident_frontier
+        first_slot = first * block
+        plan = plan_fixed_prompt(
+            len(request.token_ids), frontier, window, block,
+            self._dsa_dcp_size or 1, self._fixed_prompt_rank,
+            np.asarray(request.dsa_fixed_prompt_block_ids, dtype=np.int32), first_slot,
+            max_rows=None if self._dsa_dcp_size else max(0, frontier - first_slot),
+        )
+        if not plan.num_rows:
+            return None
+        with torch.npu.stream(self.lmcache_engine.gpu_connector.load_stream):
+            self._submit_prompt_prewarm(request.req_id, source, caches, fixed_plan=plan, cold=True)
+        return plan
+
     def prewarm_prompt_tail(
         self, req_id: str, positions: tuple[int, ...] | memoryview = (), target_slots: tuple[int, ...] | memoryview = (),
         *, fixed_plan=None,
@@ -241,6 +295,16 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             or state.dense_prefix_resident_tokens or not num_rows
         ):
             return False
+        cold = getattr(state, "cold_fixed_prompt_plan", None)
+        if cold is not None and fixed_plan is not None:
+            # The runner owns the final row/generation. Only hand off the
+            # cold copy once, and only for the same positions and HBM pages.
+            state.cold_fixed_prompt_plan = None
+            if cold.ranges == fixed_plan.ranges and np.array_equal(
+                cold.block_ids, fixed_plan.block_ids
+            ):
+                self._consume_dsa_cold_dense_load_readiness(state)
+                return True
         source = self._prepared_sparse_source(state, 0, state.token_count)
         if fixed_plan is None:
             source_end = positions[-1] + 1
@@ -252,9 +316,31 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             return False
 
         self._consume_dsa_cold_dense_load_readiness(state)
-        caches = self._kvcaches_for_group(0)
-        connector = engine.gpu_connector
-        sdma = self._prompt_sdma if source.owner_lease is not None else None
+        self._submit_prompt_prewarm(
+            req_id, source, self._kvcaches_for_group(0), positions, target_slots,
+            fixed_plan=fixed_plan,
+        )
+        return True
+
+    def _submit_prompt_prewarm(
+        self, req_id: str, source: Any, caches: list, positions=(), target_slots=(),
+        *, fixed_plan=None, cold: bool = False,
+    ) -> None:
+        """Submit the configured transfer on the caller's stream, including the SDMA join."""
+        connector = self.lmcache_engine.gpu_connector
+        num_rows = len(positions) if fixed_plan is None else fixed_plan.num_rows
+        sdma = None
+        if source.owner_lease is not None:
+            if cold:
+                sdma = self._cold_prompt_sdma
+            else:
+                # A resumed request can need a foreground copy while a fresh
+                # request is loading. Never re-record the loader's events here.
+                if self._prompt_sdma is None and self._cold_prompt_sdma is not None:
+                    from lmcache_ascend.v1.npu_connector.prompt_prewarm import SdmaPromptPrewarm
+
+                    self._prompt_sdma = SdmaPromptPrewarm(self._cold_prompt_sdma.streams)
+                sdma = self._prompt_sdma
         try:
             fused = False
             if self._fuse_fixed_prompt_prewarm:
@@ -288,18 +374,22 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             # Unleased CPU chunks may be unpinned when the request binding changes.
             if source.owner_lease is None:
                 torch.npu.current_stream().synchronize()
+        mode = "fused" if fused else "layerwise"
+        if fused and sdma is not None:
+            mode = f"sdma streams={min(sdma.streams, len(caches))}"
+        if cold:
+            mode += " phase=cold_load"
+        self._log_prompt_prewarm(req_id, num_rows, len(caches), mode)
+
+    def _log_prompt_prewarm(self, req_id: str, rows: int, layers: int, mode: str) -> None:
         if logger.isEnabledFor(logging.INFO):
+            engine = self.lmcache_engine
             cpu_dtype = engine._shared_cpu_dtype_for_kv_group(0)
-            row_bytes = sum(connector.checkpoint_plane_widths(0)) * cpu_dtype.itemsize
-            mode = "fused" if fused else "layerwise"
-            if fused and sdma is not None:
-                mode = f"sdma streams={min(sdma.streams, len(caches))}"
+            row_bytes = sum(engine.gpu_connector.checkpoint_plane_widths(0)) * cpu_dtype.itemsize
             logger.info(
                 "[PROMPT_TAIL_PREWARM] req_id=%s rank=%d rows=%d layers=%d h2d_bytes=%d mode=%s",
-                req_id, engine.metadata.worker_id, num_rows, len(caches),
-                num_rows * len(caches) * row_bytes, mode,
+                req_id, engine.metadata.worker_id, rows, layers, rows * layers * row_bytes, mode,
             )
-        return True
 
     def _record_dsa_cold_dense_load_readiness(
         self, state, readiness=None, additional_owners=()
@@ -339,10 +429,6 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         self._prepare_cold_graph_pointers = bool(
             int(os.getenv("VLLM_ASCEND_SFA_FULL_GRAPH", "0"))
         )
-        self._fuse_fixed_prompt_prewarm = (
-            int(os.getenv("VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS", "0")) > 0
-            and os.getenv("LMCACHE_ASCEND_FUSED_PROMPT_PREWARM", "1") != "0"
-        )
         self._defer_prepared_sparse_setup = self._prepare_cold_graph_pointers
         # Cache the existing dense-load compatibility switches on scheduler and
         # worker alike. Legacy staged copies cannot export async readiness.
@@ -363,24 +449,15 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 else {}
             ),
         )
-        self._prompt_sdma = None
-        if (
-            self._fuse_fixed_prompt_prewarm
-            and role == KVConnectorRole.WORKER
-            and self.config.pd_role == "receiver"
-            and self.config.decoder_storage_mode == "process"
-        ):
-            streams = int(os.getenv("LMCACHE_ASCEND_PROMPT_PREWARM_SDMA_STREAMS", "0"))
-            if streams:
-                from lmcache_ascend.v1.npu_connector.prompt_prewarm import (
-                    SdmaPromptPrewarm,
-                )
-
-                self._prompt_sdma = SdmaPromptPrewarm(streams)
+        self._configure_prompt_prewarm(role)
         if role == KVConnectorRole.WORKER and getattr(self, "_dsa_dcp_size", None):
             from vllm.distributed.parallel_state import get_tp_group
             from lmcache_ascend.v1.dcp_write_group import DcpWriteGroup
 
+            if self._overlap_fixed_prompt_prewarm:
+                from vllm.distributed.parallel_state import get_dcp_group
+
+                self._fixed_prompt_rank = get_dcp_group().rank_in_group
             self.lmcache_engine.dcp_write_group = DcpWriteGroup(
                 get_tp_group(), float(self.config.blocking_timeout_secs),
             )

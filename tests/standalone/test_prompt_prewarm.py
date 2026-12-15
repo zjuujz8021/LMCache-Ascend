@@ -147,7 +147,8 @@ def test_bind_destinations_preserves_layer_and_plane_order():
 
 
 @pytest.mark.parametrize("streams", [1, 2, 4])
-def test_sdma_batches_cover_all_layers_and_join_before_publish(monkeypatch, streams):
+@pytest.mark.parametrize("cold", [False, True])
+def test_sdma_batches_cover_all_layers_and_join_before_publish(monkeypatch, streams, cold):
     """Model stream dependencies without synchronizing the host or reading the NPU."""
     num_layers = 7
     chunks = torch.arange(num_layers * 2).view(num_layers, 2) + 1000
@@ -173,15 +174,17 @@ def test_sdma_batches_cover_all_layers_and_join_before_publish(monkeypatch, stre
             self.recorded = stream.work.copy()
 
     main = active = Stream()
+    caller = Stream() if cold else main
 
     @contextmanager
     def select(stream):
         nonlocal active
+        previous = active
         active = stream
         try:
             yield
         finally:
-            active = main
+            active = previous
 
     def submit(host, planes, spans, chunk, k_bytes, pe_bytes):
         assert active in held and ready in active.work
@@ -221,16 +224,23 @@ def test_sdma_batches_cover_all_layers_and_join_before_publish(monkeypatch, stre
         batches.clear()
         chunks.add_(100)
         ready = f"ready-{step}"
-        main.work = {ready}
-        assert prewarm.try_fused_prompt_prewarm(
-            connector,
-            source,
-            caches,
-            (),
-            (),
-            fixed_plan=NS(copy_runs=lambda *_: runs),
-            sdma=sdma,
-        )
+        main.work.clear()
+        caller.work = {ready}
+        with select(caller):
+            assert prewarm.try_fused_prompt_prewarm(
+                connector,
+                source,
+                caches,
+                (),
+                (),
+                fixed_plan=NS(copy_runs=lambda *_: runs),
+                sdma=sdma,
+            )
+        if cold:
+            assert not main.work and main not in held
+            completed = Event()
+            completed.record(caller)
+            main.wait_event(completed)
         assert active is main and len(held) == len(batches) == streams
         assert {ready, *chunks[:, 0].tolist()} <= main.work
         np.testing.assert_array_equal(np.vstack([b[0] for b in batches]), chunks)
