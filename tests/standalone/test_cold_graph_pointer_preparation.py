@@ -3,10 +3,13 @@
 
 import ast
 import os
+from collections import deque
 from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import sys
+import time
 from types import ModuleType, SimpleNamespace as NS
 
 import numpy as np
@@ -121,26 +124,130 @@ def test_derived_preparation_precedes_final_fence(
 
 
 @pytest.fixture
-def prewarm_methods():
+def prewarm_methods(monkeypatch):
+    monkeypatch.delenv("VLLM_ASCEND_DSA_TTFT_LOG_DIR", raising=False)
     path = Path(__file__).resolve().parents[2] / (
         "lmcache_ascend/integration/vllm/vllm_v1_adapter.py"
     )
-    cls = next(
-        n for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.ClassDef) and n.name == "LMCacheAscendConnectorV1Impl"
-    )
+    classes = {
+        n.name: n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.ClassDef)
+    }
+    cls = classes["LMCacheAscendConnectorV1Impl"]
     names = {
         "_configure_prompt_prewarm", "_submit_prompt_prewarm", "_log_prompt_prewarm",
         "prewarm_prompt_tail", "prewarm_cold_fixed_prompt",
+        "_submit_dsa_cold_compact_load", "_publish_completed_cold_load",
+        "build_connector_worker_meta",
     }
     cls.body = [n for n in cls.body if getattr(n, "name", None) in names]
+
+    class Base(NS):
+        def _submit_dsa_cold_compact_load(self, request):
+            self.submitted.append(request.req_id)
+
+        def _publish_completed_cold_load(self, req_id, entry, state, was_aborted):
+            self.submitted.remove(req_id)
+
     logger = logging.getLogger(__name__)
-    scope = dict(torch=torch, np=np, closing=closing, logger=logger, logging=logging,
-                 LMCacheConnectorV1Impl=NS, os=os, KVConnectorRole=NS(WORKER="worker"))
+    scope = dict(
+        torch=torch, np=np, closing=closing, logger=logger, logging=logging,
+        LMCacheConnectorV1Impl=Base, os=os, KVConnectorRole=NS(WORKER="worker"),
+        KVConnectorWorkerMetadata=object, dataclass=dataclass, field=field,
+        deque=deque, time=time,
+    )
     module = ast.parse("from __future__ import annotations")
-    module.body.append(cls)
+    module.body.extend([
+        classes["_WorkerTTFTTrace"], classes["LiveSourceWorkerMetadata"],
+        classes["CheckpointWorkerMetadata"], cls,
+    ])
     exec(compile(module, str(path), "exec"), scope)
     return scope[cls.name]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_ttft_reports_only_completed_prewarm_intervals(
+    monkeypatch, prewarm_methods, enabled
+):
+    if enabled:
+        monkeypatch.setenv("VLLM_ASCEND_DSA_TTFT_LOG_DIR", "/trace")
+    monkeypatch.setenv("VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS", "32768")
+    monkeypatch.setenv("LMCACHE_ASCEND_PROMPT_PREWARM_SDMA_STREAMS", "0")
+    monkeypatch.setenv("LMCACHE_ASCEND_FUSED_PROMPT_PREWARM", "1")
+    events, operations = [], []
+
+    class Event:
+        ready = False
+
+        def __init__(self, *, enable_timing):
+            assert enabled and enable_timing
+            events.append(self)
+
+        def record(self):
+            operations.append("event")
+
+        def query(self):
+            return self.ready
+
+        def elapsed_time(self, end):
+            assert end.ready and events.index(end) == events.index(self) + 1
+            return 1.5
+
+    def fused_copy(*args, **kwargs):
+        operations.append("submit")
+        return True
+
+    monkeypatch.setattr(torch, "npu", NS(Event=Event), raising=False)
+    monkeypatch.setitem(
+        sys.modules, "lmcache_ascend.v1.npu_connector.prompt_prewarm",
+        NS(try_fused_prompt_prewarm=fused_copy),
+    )
+    adapter = prewarm_methods(
+        config=NS(pd_role="receiver", decoder_storage_mode="process"),
+        lmcache_engine=NS(
+            gpu_connector=NS(), metadata=NS(worker_id=3),
+            drain_live_source_descriptors=lambda: {},
+            drain_remote_fill_terminal_results=lambda: {},
+        ),
+        _fence_live_source_descriptors=lambda: None,
+        _build_prefill_admission_report=lambda: (),
+        _log_prompt_prewarm=lambda *args: None,
+        submitted=[],
+    )
+    adapter._configure_prompt_prewarm("worker")
+    start_ns = time.monotonic_ns()
+    adapter._submit_dsa_cold_compact_load(NS(req_id="a", load_spec=NS()))
+    assert adapter.submitted == ["a"]
+    for req_id, cold in [("a", True), ("b", False)]:
+        adapter._submit_prompt_prewarm(
+            req_id, NS(owner_lease=object()), [object()], (1,), (1,), cold=cold
+        )
+    first = adapter.build_connector_worker_meta()
+    adapter._publish_completed_cold_load("a", None, None, False)
+    assert not adapter.submitted
+    last = adapter.build_connector_worker_meta()
+    if not enabled:
+        assert first is last is None and operations == ["submit", "submit"]
+        return
+    assert operations == ["event", "submit", "event"] * 2
+    (load,) = first.ttft_timings
+    assert load["req_id"] == "a" and load["rank"] == 3
+    assert load["event"] == "load_started" and start_ns <= load["ts_ns"]
+    (ready,) = last.ttft_timings
+    assert ready["req_id"] == "a" and ready["event"] == "load_ready"
+    assert ready["ts_ns"] >= load["ts_ns"]
+    assert adapter.build_connector_worker_meta() is None
+    # Foreground transfer can finish while the earlier cold load is pending.
+    for end, req_id, phase in [
+        (events[3], "b", "running"), (events[1], "a", "cold_load")
+    ]:
+        end.ready = True
+        (result,) = adapter.build_connector_worker_meta().ttft_timings
+        assert result["rank"] == 3 and result["req_id"] == req_id
+        assert result["phase"] == phase and result["prewarm_ms"] == 1.5
+        assert result["event"] == "prewarm" and load["ts_ns"] <= result["ts_ns"]
+    assert adapter.build_connector_worker_meta() is None
 
 
 @pytest.mark.parametrize("overlap", [0, 1])

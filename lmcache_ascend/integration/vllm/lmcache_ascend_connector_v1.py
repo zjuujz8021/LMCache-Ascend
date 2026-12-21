@@ -194,6 +194,13 @@ class LMCacheAscendConnectorV1Dynamic(LMCacheConnectorV1Dynamic):
             vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config
         )
 
+    def get_dsa_direct_load_blocker(self, req_id: str) -> str | None:
+        """Return the current slot owner only for a deferred direct-HBM lookup."""
+        engine = self._lmcache_engine
+        if req_id in getattr(engine, "_dsa_group1_direct_hbm_deferred_req_ids", ()):
+            return getattr(engine, "_dsa_group1_direct_hbm_active_req_id", None)
+        return None
+
     def prepare_sparse_graph_step(
         self,
         target_layer_names: tuple[str, ...],

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections import deque
 from collections.abc import Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -173,6 +174,7 @@ class LiveSourceWorkerMetadata(KVConnectorWorkerMetadata):
     checkpoint_results = ()
     # Keyword-only to preserve CheckpointWorkerMetadata's positional protocol.
     prefill_admission: tuple[dict, ...] = field(default=(), kw_only=True)
+    ttft_timings: tuple[dict, ...] = field(default=(), kw_only=True)
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -191,12 +193,15 @@ class LiveSourceWorkerMetadata(KVConnectorWorkerMetadata):
                 )
             results[req_id] = dict(result)
         admission = self.prefill_admission + other.prefill_admission
+        timings = self.ttft_timings + other.ttft_timings
         if self.checkpoint_results or other.checkpoint_results:
             return CheckpointWorkerMetadata(
                 merged, results, self.checkpoint_results + other.checkpoint_results,
-                prefill_admission=admission,
+                prefill_admission=admission, ttft_timings=timings,
             )
-        return LiveSourceWorkerMetadata(merged, results, prefill_admission=admission)
+        return LiveSourceWorkerMetadata(
+            merged, results, prefill_admission=admission, ttft_timings=timings
+        )
 
 
 @dataclass
@@ -209,6 +214,37 @@ class _LiveSourceReadyFence:
     event: Any
     event_source: str
     ready_at_finalize: Optional[bool]
+
+
+class _WorkerTTFTTrace:
+    """Send host timestamps and completed device intervals via worker metadata."""
+
+    def __init__(self, rank: int):
+        self.rank = rank
+        self.ready: list[dict] = []
+        # Both the cold-load and forward threads can append completed submissions.
+        self.pending: deque[tuple[dict, Any, Any]] = deque()
+
+    def mark(self, req_id: str, event: str) -> None:
+        self.ready.append(
+            dict(req_id=req_id, rank=self.rank, event=event, ts_ns=time.monotonic_ns())
+        )
+
+    def drain(self) -> tuple[dict, ...]:
+        if not self.pending and not self.ready:
+            return ()
+        # Streams can complete out of order. Only poll each pending pair once.
+        for _ in range(len(self.pending)):
+            item = self.pending.popleft()
+            report, start, end = item
+            if not end.query():
+                self.pending.append(item)
+                continue
+            report["prewarm_ms"] = float(start.elapsed_time(end))
+            self.ready.append(report)
+        reports = tuple(self.ready)
+        self.ready.clear()
+        return reports
 
 
 class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
@@ -227,6 +263,12 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             self.config.pd_role == "receiver"
             and self.config.decoder_storage_mode == "process"
         )
+        self._ttft_trace = None
+        if (
+            process_receiver and role == KVConnectorRole.WORKER
+            and os.getenv("VLLM_ASCEND_DSA_TTFT_LOG_DIR")
+        ):
+            self._ttft_trace = _WorkerTTFTTrace(self.lmcache_engine.metadata.worker_id)
         self._overlap_fixed_prompt_prewarm = (
             process_receiver
             and getattr(self, "_fixed_prompt_geometry", None) is not None
@@ -341,6 +383,15 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
 
                     self._prompt_sdma = SdmaPromptPrewarm(self._cold_prompt_sdma.streams)
                 sdma = self._prompt_sdma
+        trace = getattr(self, "_ttft_trace", None)
+        if trace is not None:
+            start = torch.npu.Event(enable_timing=True)
+            end = torch.npu.Event(enable_timing=True)
+            report = dict(
+                req_id=req_id, rank=trace.rank, event="prewarm", ts_ns=time.monotonic_ns(),
+                phase="cold_load" if cold else "running",
+            )
+            start.record()
         try:
             fused = False
             if self._fuse_fixed_prompt_prewarm:
@@ -370,6 +421,10 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                     next(transfer)
                     for _ in source.layers:
                         transfer.send((selected, 0, slots))
+            if trace is not None:
+                # SDMA joins its side streams on the caller stream before returning.
+                end.record()
+                trace.pending.append((report, start, end))
         finally:
             # Unleased CPU chunks may be unpinned when the request binding changes.
             if source.owner_lease is None:
@@ -1397,13 +1452,16 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
             self.lmcache_engine.drain_remote_fill_terminal_results()
         )
         admission = self._build_prefill_admission_report()
+        trace = getattr(self, "_ttft_trace", None)
+        timings = trace.drain() if trace is not None else ()
         return (
             LiveSourceWorkerMetadata(
                 {req_id: [descriptor] for req_id, descriptor in descriptors.items()},
                 remote_fill_results,
                 prefill_admission=admission,
+                ttft_timings=timings,
             )
-            if descriptors or remote_fill_results or admission
+            if descriptors or remote_fill_results or admission or timings
             else None
         )
 
@@ -2166,6 +2224,8 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
         return delay_free, return_params
 
     def _submit_dsa_cold_compact_load(self, request: ReqMeta) -> None:
+        if (trace := getattr(self, "_ttft_trace", None)) is not None:
+            trace.mark(request.req_id, "load_started")
         if hasattr(request.load_spec, "checkpoint_generation"):
             # The local index tail uses the existing CPU-load stream/fences.
             # Preserve the existing guard against concurrent runtime graph capture.
@@ -2179,6 +2239,13 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 )
                 self._activate_checkpoint_io()
         super()._submit_dsa_cold_compact_load(request)
+
+    def _publish_completed_cold_load(
+        self, req_id: str, entry: Any, state: Any, was_aborted: bool
+    ) -> None:
+        super()._publish_completed_cold_load(req_id, entry, state, was_aborted)
+        if self._ttft_trace is not None and not was_aborted:
+            self._ttft_trace.mark(req_id, "load_ready")
 
     def _run_dsa_cold_compact_load(
         self,
@@ -2381,6 +2448,7 @@ class LMCacheAscendConnectorV1Impl(LMCacheConnectorV1Impl):
                 metadata = CheckpointWorkerMetadata(
                     metadata.descriptors, metadata.remote_fill_results, results,
                     prefill_admission=metadata.prefill_admission,
+                    ttft_timings=metadata.ttft_timings,
                 )
         sources_drained = getattr(worker, "sources_drained", None)
         if (

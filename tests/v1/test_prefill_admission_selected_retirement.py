@@ -268,6 +268,7 @@ class TestPrefillAdmissionSelectedRetirement(unittest.TestCase):
                     descriptors={"d": [1]},
                     remote_fill_results={},
                     prefill_admission=(),
+                    ttft_timings=({"rank": 0},),
                 )
 
         def _make_subject() -> tuple[_FakeImpl, _FakeWorker]:
@@ -301,6 +302,7 @@ class TestPrefillAdmissionSelectedRetirement(unittest.TestCase):
         worker_a.jobs.clear()
         meta_a = impl_a.build_connector_worker_meta()
         self.assertEqual(meta_a.checkpoint_results, ("ckpt-ready",))
+        self.assertEqual(meta_a.ttft_timings, ({"rank": 0},))
         self.assertNotIn("start_load_kv", impl_a.__dict__)
         self.assertNotIn("build_connector_worker_meta", impl_a.__dict__)
         self.assertNotIn("get_finished_stores", impl_a.lmcache_engine.__dict__)
@@ -320,6 +322,7 @@ class TestPrefillAdmissionSelectedRetirement(unittest.TestCase):
                 descriptors={"m": [2]},
                 remote_fill_results={},
                 prefill_admission=(),
+                ttft_timings=(),
             )
 
         def orig_stores(req_ids: set[str]) -> set[str]:

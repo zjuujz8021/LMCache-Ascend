@@ -10,6 +10,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 LN = ROOT.parent / "LMCache-NPU"
+if not LN.is_dir():
+    LN = ROOT.parent / "LMCache"
 VA = ROOT.parent / "vllm-ascend"
 
 
@@ -112,7 +114,12 @@ def fixture():
     # Use the deployed subclass declaration, preserving its real base class.
     declarations(
         ROOT / "lmcache_ascend/integration/vllm/lmcache_ascend_connector_v1.py",
-        {"LMCacheAscendConnectorV1Dynamic": {"supports_dsa_compact_load"}},
+        {
+            "LMCacheAscendConnectorV1Dynamic": {
+                "supports_dsa_compact_load",
+                "get_dsa_direct_load_blocker",
+            }
+        },
         ns,
     )
     declarations(
@@ -217,14 +224,30 @@ def test_actual_ascend_dynamic_mro_enters_capture_and_restores_idle_dispatch():
 
 def test_checkpoint_results_survive_both_tp_aggregation_orders():
     *_, ns = fixture()
-    plain = ns["LiveSourceWorkerMetadata"]({"a": [1]}, {})
-    result = ns["CheckpointWorkerMetadata"]({}, {}, ("checkpoint-ready",))
+    plain = ns["LiveSourceWorkerMetadata"](
+        {"a": [1]}, {}, ttft_timings=({"rank": 0},)
+    )
+    result = ns["CheckpointWorkerMetadata"](
+        {}, {}, ("checkpoint-ready",), ttft_timings=({"rank": 1},)
+    )
     for merged in (plain.aggregate(result), result.aggregate(plain)):
         assert merged.descriptors == {"a": [1]}
         assert merged.checkpoint_results == ("checkpoint-ready",)
+        assert sorted(t["rank"] for t in merged.ttft_timings) == [0, 1]
     assert [f.name for f in fields(plain)] == [
-        "descriptors", "remote_fill_results", "prefill_admission"
+        "descriptors", "remote_fill_results", "prefill_admission", "ttft_timings"
     ]
+
+
+def test_direct_slot_wait_excludes_ordinary_pending_lookups():
+    engine, dynamic, *_ = fixture()
+    assert dynamic.get_dsa_direct_load_blocker("b") is None
+    engine._dsa_group1_direct_hbm_active_req_id = "a"
+    engine._dsa_group1_direct_hbm_deferred_req_ids = {"b"}
+    assert dynamic.get_dsa_direct_load_blocker("b") == "a"
+    assert dynamic.get_dsa_direct_load_blocker("c") is None
+    del engine._dsa_group1_direct_hbm_active_req_id
+    assert dynamic.get_dsa_direct_load_blocker("b") is None
 
 
 def test_release_only_control_frame_retires_restore_owners_and_restores_idle_methods():
